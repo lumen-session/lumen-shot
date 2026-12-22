@@ -58,6 +58,12 @@ if command -v ffmpeg >/dev/null; then
   [ "$(ffprobe -v error -select_streams v -show_entries stream=width,height -of csv=p=0 "$V" 2>/dev/null)" = 200,150 ]
   ok $? "as big as it was dragged, even"
   [ ! -e "$XDG_RUNTIME_DIR/lumen-shot.pid" ]; ok $? "and nothing is left running"
+else
+  # CI names what has to be there, so that a green run has tried the recording
+  case " ${LUMEN_TEST_REQUIRE:-} " in
+    *" ffmpeg "*) ok 1 "ffmpeg is there to try the recording" ;;
+    *) echo "# SKIP the recording: ffmpeg is not installed" ;;
+  esac
 fi
 # ---- what goes wrong
 mkdir -p "$WORK/bin" "$WORK/tmp"

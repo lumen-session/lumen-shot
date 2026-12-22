@@ -58,7 +58,66 @@ if command -v ffmpeg >/dev/null; then
   [ "$(ffprobe -v error -select_streams v -show_entries stream=width,height -of csv=p=0 "$V" 2>/dev/null)" = 200,150 ]
   ok $? "as big as it was dragged, even"
   [ ! -e "$XDG_RUNTIME_DIR/lumen-shot.pid" ]; ok $? "and nothing is left running"
+else
+  # CI names what has to be there, so that a green run has tried the recording
+  case " ${LUMEN_TEST_REQUIRE:-} " in
+    *" ffmpeg "*) ok 1 "ffmpeg is there to try the recording" ;;
+    *) echo "# SKIP the recording: ffmpeg is not installed" ;;
+  esac
 fi
+# ---- what goes wrong
+mkdir -p "$WORK/bin" "$WORK/tmp"
+export PATH=$WORK/bin:$PATH TMPDIR=$WORK/tmp LC_ALL=C.UTF-8 LANGUAGE=en
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/notes"\n' "$WORK" >"$WORK/bin/notify-send"
+chmod +x "$WORK/bin/notify-send"
+rescued() { ls "$TMPDIR"/Screenshot-*.png 2>/dev/null | head -1; }
+forget() { rm -f "$TMPDIR"/Screenshot-*.png "$WORK/notes"; echo -n | xclip -selection clipboard >/dev/null 2>&1; }
+touch "$WORK/file"      # nothing can be saved under it
+
+forget
+timeout 20 lumen-shot --full --output "$WORK/file/a.png" >"$WORK/lost" 2>"$WORK/err2"
+[ $? = 1 ] && [ "$(cat "$WORK/lost")" = "" ] && [ "$(size "$(rescued)")" = 800x600 ]
+ok $? "a picture that cannot be saved is kept elsewhere, and the program says it failed"
+xclip -selection clipboard -t image/png -o 2>/dev/null | identify - >/dev/null 2>&1; ok $? "and is on the clipboard"
+grep -q "could not be saved.*$(rescued)" "$WORK/notes" && ! grep -q "Screenshot taken" "$WORK/notes"
+ok $? "and a notification says where"
+
+forget
+rm -rf "$HOME/Pictures"; touch "$HOME/Pictures"
+timeout 8 lumen-shot >"$WORK/lost" 2>>"$WORK/err2" &
+P=$!; sleep 1.5
+xdotool mousemove 120 90 mousedown 1 mousemove 200 150 mousemove 220 170 mouseup 1
+sleep 0.5; xdotool key Return; wait $P
+[ $? = 1 ] && [ "$(size "$(rescued)")" = 100x80 ]; ok $? "so is one kept from the bar, and it does not stay running"
+rm "$HOME/Pictures"
+
+if command -v ffmpeg >/dev/null; then
+  # an ffmpeg that fails after writing something: a black screen, half a video
+  cat >"$WORK/bin/ffmpeg" <<EOC
+#!/bin/sh
+for last; do :; done
+case "\$*" in
+*image2pipe*) printf 'P6\\n800 600\\n255\\n'; head -c 1440000 /dev/zero; exit 1 ;;
+*x11grab*) echo junk >"\$last"; echo "boom: no room" >&2; exit 1 ;;
+esac
+exec $(command -v ffmpeg) "\$@"
+EOC
+  chmod +x "$WORK/bin/ffmpeg"
+  forget
+  lumen-shot --full --output "$WORK/after.png" >/dev/null 2>>"$WORK/err2"
+  [ "$(convert "$WORK/after.png" -crop 1x1+200+100 -format '%[hex:p{0,0}]' info: 2>/dev/null)" = 336699 ]
+  ok $? "what a failed ffmpeg saw of the screen is not used"
+  timeout 30 lumen-shot >"$WORK/video2" 2>>"$WORK/err2" &
+  P=$!; sleep 1.5
+  xdotool mousemove 100 80 mousedown 1 mousemove 301 231 mouseup 1
+  sleep 0.5; xdotool key r; wait $P
+  [ $? = 1 ] && grep -q "The recording failed.*boom" "$WORK/notes" && ! grep -q "Recording saved" "$WORK/notes" &&
+    [ "$(cat "$WORK/video2")" = "" ]
+  ok $? "a recording that ffmpeg fails is not reported as saved"
+  rm "$WORK/bin/ffmpeg"
+fi
+! grep -E 'Traceback' "$WORK/err2"; ok $? "and none of it is a traceback"
+
 lumen-shot --bogus 2>/dev/null; [ $? = 2 ]; ok $? "an unknown option is refused"
 ! grep -E 'Traceback|Error' "$WORK/err"; ok $? "with nothing to complain about"
 echo "1..$n"

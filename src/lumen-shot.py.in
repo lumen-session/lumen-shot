@@ -8,7 +8,7 @@ With --output or --no-save the dragged region is taken as soon as the button is 
 --window the window that has the focus. A picture is kept in Pictures/Screenshots (or in FILE) and copied to the
 clipboard. Needs Python's GObject introspection and GTK 3; ffmpeg to record (and to see the screen as the compositor
 draws it), xclip for the clipboard and pactl for the sound."""
-import gettext, json, os, shutil, signal, subprocess, sys, time
+import gettext, json, os, shutil, signal, subprocess, sys, tempfile, time
 
 sys.path.insert(0, "@pkgdatadir@")
 import gi
@@ -167,16 +167,37 @@ def monitor_box(x, y):
 
 
 def keep(pixbuf, path, clipboard=True):
-    """Where it is kept (or None) and on the clipboard."""
+    """Where it is kept (or None) and on the clipboard. False if it could not be saved there: then it is on the
+    clipboard and in a temporary file, and a notification says so."""
+    failed = None
     if path:
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        pixbuf.savev(path, "png", [], [])
-    if clipboard and shutil.which("xclip"):
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            pixbuf.savev(path, "png", [], [])
+        except (OSError, GLib.Error) as e:
+            failed = e
+    if (clipboard or failed) and shutil.which("xclip"):
         # xclip stays behind to hand the picture over, until something else is copied
         data = pixbuf.save_to_bufferv("png", [], [])[1]
         subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png"], input=data,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return path
+    if failed is None:
+        return path
+    rescue(pixbuf, getattr(failed, "message", None) or str(failed))
+    return False
+
+
+def rescue(pixbuf, error):
+    body = error
+    try:
+        handle, spare = tempfile.mkstemp(prefix=time.strftime("Screenshot-%Y-%m-%d-%H%M%S-"), suffix=".png")
+        os.close(handle)
+        pixbuf.savev(spare, "png", [], [])
+        body = _("%(error)s. A copy is at %(path)s") % {"error": error, "path": spare}
+    except (OSError, GLib.Error):
+        pass
+    print("lumen-shot: " + body, file=sys.stderr)
+    notify(_("The screenshot could not be saved"), body, urgent=True)
 
 
 def popup(hint):
@@ -444,8 +465,11 @@ class Picker:
         picture = self.picture()
         self.close()
         path = keep(picture, default_path())
-        print(path)
-        notify(_("Screenshot taken"), path)
+        if path:
+            print(path)
+            notify(_("Screenshot taken"), path)
+        else:
+            self.app.failed = True
         Gtk.main_quit()
 
     def copy(self):
@@ -601,6 +625,7 @@ class Recorder:
 class App:
     def __init__(self, pixbuf, colours, done=None):
         self.recorder = None
+        self.failed = False
         self.picker = Picker(self, pixbuf, colours, done)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, self.again)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.again)
@@ -640,7 +665,7 @@ def interactive(pixbuf, colours):
         provider.load_from_data((CSS % dict(colours, red=RED)).encode())
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-        App(pixbuf, colours)
+        app = App(pixbuf, colours)
         Gtk.main()
     finally:
         if running() is None:
@@ -648,7 +673,7 @@ def interactive(pixbuf, colours):
                 os.remove(PIDFILE)
             except OSError:
                 pass
-    return 0
+    return 1 if app.failed else 0
 
 
 def main():
@@ -690,8 +715,9 @@ def main():
     def finish(picture):
         if picture is not None:
             result["path"] = keep(picture, (output or default_path()) if save or output else None)
-            print(result["path"] or "")
-            notify(_("Screenshot taken"), result["path"] or _("Copied to the clipboard"))
+            if result["path"] is not False:
+                print(result["path"] or "")
+                notify(_("Screenshot taken"), result["path"] or _("Copied to the clipboard"))
         if Gtk.main_level():
             Gtk.main_quit()
 
@@ -705,6 +731,8 @@ def main():
         Gtk.main()
     else:
         return interactive(pixbuf, theme())
+    if result.get("path") is False:
+        return 1
     return 0 if result or mode == "region" else 1
 
 

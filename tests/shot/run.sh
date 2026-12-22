@@ -59,6 +59,34 @@ if command -v ffmpeg >/dev/null; then
   ok $? "as big as it was dragged, even"
   [ ! -e "$XDG_RUNTIME_DIR/lumen-shot.pid" ]; ok $? "and nothing is left running"
 fi
+# ---- what goes wrong
+mkdir -p "$WORK/bin" "$WORK/tmp"
+export PATH=$WORK/bin:$PATH TMPDIR=$WORK/tmp LC_ALL=C.UTF-8 LANGUAGE=en
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/notes"\n' "$WORK" >"$WORK/bin/notify-send"
+chmod +x "$WORK/bin/notify-send"
+rescued() { ls "$TMPDIR"/Screenshot-*.png 2>/dev/null | head -1; }
+forget() { rm -f "$TMPDIR"/Screenshot-*.png "$WORK/notes"; echo -n | xclip -selection clipboard >/dev/null 2>&1; }
+touch "$WORK/file"      # nothing can be saved under it
+
+forget
+timeout 20 lumen-shot --full --output "$WORK/file/a.png" >"$WORK/lost" 2>"$WORK/err2"
+[ $? = 1 ] && [ "$(cat "$WORK/lost")" = "" ] && [ "$(size "$(rescued)")" = 800x600 ]
+ok $? "a picture that cannot be saved is kept elsewhere, and the program says it failed"
+xclip -selection clipboard -t image/png -o 2>/dev/null | identify - >/dev/null 2>&1; ok $? "and is on the clipboard"
+grep -q "could not be saved.*$(rescued)" "$WORK/notes" && ! grep -q "Screenshot taken" "$WORK/notes"
+ok $? "and a notification says where"
+
+forget
+rm -rf "$HOME/Pictures"; touch "$HOME/Pictures"
+timeout 8 lumen-shot >"$WORK/lost" 2>>"$WORK/err2" &
+P=$!; sleep 1.5
+xdotool mousemove 120 90 mousedown 1 mousemove 200 150 mousemove 220 170 mouseup 1
+sleep 0.5; xdotool key Return; wait $P
+[ $? = 1 ] && [ "$(size "$(rescued)")" = 100x80 ]; ok $? "so is one kept from the bar, and it does not stay running"
+rm "$HOME/Pictures"
+
+! grep -E 'Traceback' "$WORK/err2"; ok $? "and none of it is a traceback"
+
 lumen-shot --bogus 2>/dev/null; [ $? = 2 ]; ok $? "an unknown option is refused"
 ! grep -E 'Traceback|Error' "$WORK/err"; ok $? "with nothing to complain about"
 echo "1..$n"

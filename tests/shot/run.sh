@@ -85,6 +85,31 @@ sleep 0.5; xdotool key Return; wait $P
 [ $? = 1 ] && [ "$(size "$(rescued)")" = 100x80 ]; ok $? "so is one kept from the bar, and it does not stay running"
 rm "$HOME/Pictures"
 
+if command -v ffmpeg >/dev/null; then
+  # an ffmpeg that fails after writing something: a black screen, half a video
+  cat >"$WORK/bin/ffmpeg" <<EOC
+#!/bin/sh
+for last; do :; done
+case "\$*" in
+*image2pipe*) printf 'P6\\n800 600\\n255\\n'; head -c 1440000 /dev/zero; exit 1 ;;
+*x11grab*) echo junk >"\$last"; echo "boom: no room" >&2; exit 1 ;;
+esac
+exec $(command -v ffmpeg) "\$@"
+EOC
+  chmod +x "$WORK/bin/ffmpeg"
+  forget
+  lumen-shot --full --output "$WORK/after.png" >/dev/null 2>>"$WORK/err2"
+  [ "$(convert "$WORK/after.png" -crop 1x1+200+100 -format '%[hex:p{0,0}]' info: 2>/dev/null)" = 336699 ]
+  ok $? "what a failed ffmpeg saw of the screen is not used"
+  timeout 30 lumen-shot >"$WORK/video2" 2>>"$WORK/err2" &
+  P=$!; sleep 1.5
+  xdotool mousemove 100 80 mousedown 1 mousemove 301 231 mouseup 1
+  sleep 0.5; xdotool key r; wait $P
+  [ $? = 1 ] && grep -q "The recording failed.*boom" "$WORK/notes" && ! grep -q "Recording saved" "$WORK/notes" &&
+    [ "$(cat "$WORK/video2")" = "" ]
+  ok $? "a recording that ffmpeg fails is not reported as saved"
+  rm "$WORK/bin/ffmpeg"
+fi
 ! grep -E 'Traceback' "$WORK/err2"; ok $? "and none of it is a traceback"
 
 lumen-shot --bogus 2>/dev/null; [ $? = 2 ]; ok $? "an unknown option is refused"

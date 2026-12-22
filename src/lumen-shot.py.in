@@ -129,10 +129,11 @@ def grab():
     root = Gdk.get_default_root_window()
     width, height = root.get_width(), root.get_height()
     if shutil.which("ffmpeg"):
-        raw = subprocess.run(["ffmpeg", "-v", "error", "-f", "x11grab", "-video_size", "%dx%d" % (width, height),
-                              "-i", os.environ.get("DISPLAY", ":0"), "-frames:v", "1",
-                              "-f", "image2pipe", "-c:v", "ppm", "-"], capture_output=True).stdout
-        if raw:
+        done = subprocess.run(["ffmpeg", "-v", "error", "-f", "x11grab", "-video_size", "%dx%d" % (width, height),
+                               "-i", os.environ.get("DISPLAY", ":0"), "-frames:v", "1",
+                               "-f", "image2pipe", "-c:v", "ppm", "-"], capture_output=True)
+        raw = done.stdout
+        if done.returncode == 0 and raw:
             try:
                 loader = GdkPixbuf.PixbufLoader.new_with_type("pnm")
                 loader.write(raw)
@@ -519,7 +520,7 @@ class Recorder:
         self.log = open(LOG, "w")
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=self.log, stderr=self.log)
         self.started = GLib.get_monotonic_time()
-        self.stopping = self.finished = False
+        self.stopping = self.finished = self.failed = False
         sound = (_("with the microphone and the desktop's sound") if mic and desk else
                  _("with the microphone") if mic else _("with the desktop's sound") if desk else _("without sound"))
         notify(_("Recording"), _("%(w)d × %(h)d, %(sound)s. Run lumen-shot again or press ⏹ to stop") %
@@ -611,12 +612,17 @@ class Recorder:
         self.log.close()
         for win in self.windows:
             win.destroy()
-        if os.path.exists(self.path) and os.path.getsize(self.path):
+        written = os.path.exists(self.path) and os.path.getsize(self.path)
+        if self.proc.returncode == 0 and written:
             print(self.path)
             notify(_("Recording saved"), self.path, icon="media-record")
         else:
+            self.failed = True
             with open(LOG, errors="replace") as f:
-                notify(_("The recording failed"), f.read()[-300:], icon="media-record", urgent=True)
+                why = f.read()[-300:]
+            if written:         # part of it may still play
+                why += "\n" + _("What was recorded is at %s") % self.path
+            notify(_("The recording failed"), why, icon="media-record", urgent=True)
         Gtk.main_quit()
 
 
@@ -673,7 +679,7 @@ def interactive(pixbuf, colours):
                 os.remove(PIDFILE)
             except OSError:
                 pass
-    return 1 if app.failed else 0
+    return 1 if app.failed or (app.recorder and app.recorder.failed) else 0
 
 
 def main():

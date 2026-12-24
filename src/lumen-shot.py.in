@@ -6,7 +6,8 @@ then a bar keeps it in Pictures/Screenshots (Enter), copies it (Ctrl+C) or recor
 microphone and the desktop's sound or without. Running lumen-shot again while it records stops the recording.
 With --output or --no-save the dragged region is taken as soon as the button is let go. --full takes all the screen;
 --window the window that has the focus. A picture is kept in Pictures/Screenshots (or in FILE) and copied to the
-clipboard. Needs Python's GObject introspection and GTK 3; ffmpeg to record (and to see the screen as the compositor
+clipboard. A click on the notification that says where a file went opens its folder with it selected, which is what
+--show FILE does. Needs Python's GObject introspection and GTK 3; ffmpeg to record (and to see the screen as the compositor
 draws it), xclip for the clipboard and pactl for the sound."""
 import gettext, json, os, shutil, signal, subprocess, sys, tempfile, time
 
@@ -15,7 +16,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
 import cairo
 
 from lumen_theme import theme
@@ -59,11 +60,44 @@ def rgb(colour):
     return c.red, c.green, c.blue
 
 
-def notify(title, body="", icon="applets-screenshooter", urgent=False):
+# notify-send stays until its notification is clicked or dismissed, perhaps much later from the list of the pending
+# ones, so it is left behind with a shell, which takes next to no memory. One older than 0.7.10 has no actions.
+WAIT = """show=$1 text=$2; shift 2
+case $(notify-send --help) in
+*--action*) [ "$(notify-send --action=default="$text" "$@")" = default ] && exec "$show" --show "$file" ;;
+*) exec notify-send "$@" ;;
+esac"""
+
+
+def notify(title, body="", icon="applets-screenshooter", urgent=False, file=None):
+    """file: what a click on it shows in its folder."""
     if not shutil.which("notify-send"):
         return
-    cmd = ["notify-send", "-a", _("Screenshot"), "-i", icon] + (["-u", "critical"] if urgent else [])
-    subprocess.run(cmd + [title, body], capture_output=True)
+    args = ["-a", _("Screenshot"), "-i", icon] + (["-u", "critical"] if urgent else []) + [title, body]
+    if file:
+        subprocess.Popen(["sh", "-c", WAIT, "lumen-shot", os.path.abspath(__file__), _("Show in its folder")] + args,
+                         env=dict(os.environ, file=os.path.abspath(file)), start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        subprocess.run(["notify-send"] + args, capture_output=True)
+
+
+def show(path):
+    """The folder of path with it selected, in the file manager; one that cannot select opens the folder."""
+    path = os.path.abspath(path)
+    try:
+        Gio.bus_get_sync(Gio.BusType.SESSION, None).call_sync(
+            "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1", "ShowItems",
+            GLib.Variant("(ass)", ([GLib.filename_to_uri(path, None)], "")), None, Gio.DBusCallFlags.NONE, -1, None)
+        return 0
+    except GLib.Error:
+        pass
+    try:
+        Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(os.path.dirname(path), None), None)
+        return 0
+    except GLib.Error as e:
+        print("lumen-shot: " + e.message, file=sys.stderr)
+        return 1
 
 
 def user_dir(kind, fallback):
@@ -468,7 +502,7 @@ class Picker:
         path = keep(picture, default_path())
         if path:
             print(path)
-            notify(_("Screenshot taken"), path)
+            notify(_("Screenshot taken"), path, file=path)
         else:
             self.app.failed = True
         Gtk.main_quit()
@@ -615,7 +649,7 @@ class Recorder:
         written = os.path.exists(self.path) and os.path.getsize(self.path)
         if self.proc.returncode == 0 and written:
             print(self.path)
-            notify(_("Recording saved"), self.path, icon="media-record")
+            notify(_("Recording saved"), self.path, icon="media-record", file=self.path)
         else:
             self.failed = True
             with open(LOG, errors="replace") as f:
@@ -684,6 +718,8 @@ def interactive(pixbuf, colours):
 
 def main():
     args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--show":
+        return show(args[1])
     mode, delay, output, save, scripted = "region", 0.0, None, True, False
     i = 0
     while i < len(args):
@@ -723,7 +759,7 @@ def main():
             result["path"] = keep(picture, (output or default_path()) if save or output else None)
             if result["path"] is not False:
                 print(result["path"] or "")
-                notify(_("Screenshot taken"), result["path"] or _("Copied to the clipboard"))
+                notify(_("Screenshot taken"), result["path"] or _("Copied to the clipboard"), file=result["path"])
         if Gtk.main_level():
             Gtk.main_quit()
 

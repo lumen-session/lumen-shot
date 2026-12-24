@@ -88,6 +88,9 @@ msgstr ""
 msgid "Stop recording"
 msgstr "Terminar la grabación"
 
+msgid "Show in its folder"
+msgstr "Mostrar en su carpeta"
+
 msgid "Recording saved"
 msgstr "Grabación guardada"
 

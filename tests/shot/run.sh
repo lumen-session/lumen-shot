@@ -116,6 +116,58 @@ EOC
   ok $? "a recording that ffmpeg fails is not reported as saved"
   rm "$WORK/bin/ffmpeg"
 fi
+# ---- a click on the notification: the folder, with the file selected
+cat >"$WORK/bin/notify-send" <<EOC
+#!/bin/sh
+[ "\$1" = --help ] && { echo "  -A, --action=[NAME=]Text..."; exit; }
+printf '%s\n' "\$*" >>"$WORK/notes"
+while [ -e "$WORK/unread" ]; do sleep 0.1; done
+cat "$WORK/click"
+EOC
+cat >"$WORK/files.py" <<'EOC'
+import sys
+from gi.repository import Gio, GLib
+node = Gio.DBusNodeInfo.new_for_xml("""<node><interface name="org.freedesktop.FileManager1"><method name="ShowItems">
+<arg type="as" direction="in"/><arg type="s" direction="in"/></method></interface></node>""")
+def call(bus, sender, path, iface, method, params, invocation):
+    with open(sys.argv[1], "a") as f:
+        print(*params.unpack()[0], file=f)
+    invocation.return_value(None)
+Gio.bus_own_name(Gio.BusType.SESSION, "org.freedesktop.FileManager1", 0, lambda bus, name: bus.register_object(
+    "/org/freedesktop/FileManager1", node.interfaces[0], call, None, None), None, None)
+GLib.MainLoop().run()
+EOC
+export DBUS_SESSION_BUS_ADDRESS=unix:path=$WORK/bus
+dbus-daemon --session --nofork --nopidfile --address="$DBUS_SESSION_BUS_ADDRESS" >/dev/null 2>&1 &
+BUS=$!
+until_ test -S "$WORK/bus"
+/usr/bin/python3 "$WORK/files.py" "$WORK/shown" 2>>"$WORK/err2" &
+FILES=$!
+until_ gdbus introspect --session --dest org.freedesktop.FileManager1 --object-path /org/freedesktop/FileManager1 >/dev/null 2>&1
+rm -f "$WORK/notes"; echo default >"$WORK/click"; touch "$WORK/unread"
+timeout 10 lumen-shot --full --output "$WORK/año 1.png" >"$WORK/where" 2>>"$WORK/err2"
+[ $? = 0 ] && [ "$(cat "$WORK/where")" = "$WORK/año 1.png" ]; ok $? "it doesn't stay for the notification to be read"
+until_ grep -qs "Screenshot taken" "$WORK/notes"; sleep 0.3
+[ ! -e "$WORK/shown" ]; ok $? "nothing opens on its own"
+rm "$WORK/unread"
+until_ grep -qsx "file://$WORK/a%C3%B1o%201.png" "$WORK/shown"; ok $? "a click on the notification shows the file in its folder"
+rm -f "$WORK/notes" "$WORK/shown"; : >"$WORK/click"
+lumen-shot --full --output "$WORK/b.png" >/dev/null 2>>"$WORK/err2"
+until_ grep -qs "Screenshot taken" "$WORK/notes"; sleep 1
+[ ! -e "$WORK/shown" ]; ok $? "one that is dismissed shows nothing"
+rm -f "$WORK/notes"; echo default >"$WORK/click"
+lumen-shot --full --no-save >/dev/null 2>>"$WORK/err2"
+until_ grep -qs "Copied to the clipboard" "$WORK/notes"; sleep 1
+! grep -q -e --action "$WORK/notes" && [ ! -e "$WORK/shown" ]; ok $? "nor does one of a picture only on the clipboard"
+if command -v ffmpeg >/dev/null; then
+  lumen-shot >"$WORK/video3" 2>>"$WORK/err2" &
+  P=$!; sleep 1.5
+  xdotool mousemove 100 80 mousedown 1 mousemove 301 231 mouseup 1
+  sleep 0.5; xdotool key r; sleep 2
+  lumen-shot 2>>"$WORK/err2"; wait $P
+  until_ grep -qsx "file://$(cat "$WORK/video3")" "$WORK/shown"; ok $? "a click on a recording's shows the video"
+fi
+kill "$FILES" "$BUS"; unset DBUS_SESSION_BUS_ADDRESS
 ! grep -E 'Traceback' "$WORK/err2"; ok $? "and none of it is a traceback"
 
 lumen-shot --bogus 2>/dev/null; [ $? = 2 ]; ok $? "an unknown option is refused"

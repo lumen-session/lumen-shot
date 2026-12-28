@@ -8,8 +8,14 @@ With --output or --no-save the dragged region is taken as soon as the button is 
 --window the window that has the focus. A picture is kept in Pictures/Screenshots (or in FILE) and copied to the
 clipboard. A click on the notification that says where a file went opens its folder with it selected, which is what
 --show FILE does. Needs Python's GObject introspection and GTK 3; ffmpeg to record (and to see the screen as the compositor
-draws it), xclip for the clipboard and pactl for the sound."""
-import gettext, json, os, shutil, signal, subprocess, sys, tempfile, time
+draws it), xclip for the clipboard and pactl for the sound. On Wayland it is an X11 program that sees the screen with
+grim, records it with wf-recorder and copies with wl-copy."""
+import gettext, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
+
+# X11 programs only see one another there, but may put a window over all the monitors, which the picker does
+WAYLAND = bool(os.environ.get("WAYLAND_DISPLAY"))
+if WAYLAND:
+    os.environ["GDK_BACKEND"] = "x11"
 
 sys.path.insert(0, "@pkgdatadir@")
 import gi
@@ -19,6 +25,7 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
 import cairo
 
+from lumen_busy import apart, pressed
 from lumen_theme import theme
 
 _ = gettext.translation("@domain@", "@localedir@", fallback=True).gettext
@@ -26,6 +33,7 @@ _ = gettext.translation("@domain@", "@localedir@", fallback=True).gettext
 RUN = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
 PIDFILE = os.path.join(RUN, "lumen-shot.pid")
 LOG = os.path.join(RUN, "lumen-shot.log")
+NVENC = os.path.join(RUN, "lumen-shot.nvenc")
 OPTIONS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "lumen", "shot.json")
 RED = "#e5484d"
 
@@ -42,6 +50,7 @@ CSS = """
 .recbar .dot { color: %(red)s; }
 .recbar button { background: none; border: none; box-shadow: none; border-radius: 7px; padding: 5px; color: %(red)s; }
 .recbar button:hover { background: alpha(%(red)s,.2); }
+.recbar button:disabled { background: none; opacity: .4; }
 """
 
 
@@ -151,31 +160,82 @@ def mic_source():
     return None
 
 
-def has_nvenc():
-    return subprocess.run(["ffmpeg", "-hide_banner", "-f", "lavfi", "-i", "color=s=256x256", "-frames:v", "1",
-                           "-c:v", "h264_nvenc", "-f", "null", "-"],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+class Nvenc:
+    """Whether the graphics card can encode video. Trying it takes most of a second, so it is done in a thread, and a
+    yes is remembered until the session ends or a recording fails."""
+    trying = None
+
+    @classmethod
+    def ask(cls):
+        if cls.trying is None:
+            cls.trying = threading.Thread(target=cls._try, daemon=True)
+            cls.trying.start()
+
+    @classmethod
+    def answer(cls):
+        """Waits for it; not for GTK's thread."""
+        cls.ask()
+        cls.trying.join()
+        return cls.works
+
+    @classmethod
+    def _try(cls):
+        cls.works = False
+        try:
+            which = "%s %d" % (shutil.which("ffmpeg"), os.stat(shutil.which("ffmpeg")).st_mtime_ns)
+            if os.path.exists(NVENC):
+                with open(NVENC) as f:
+                    cls.works = f.read() == which
+            if not cls.works:
+                cls.works = subprocess.run(["ffmpeg", "-hide_banner", "-f", "lavfi", "-i", "color=s=256x256",
+                                            "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-"],
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+                if cls.works:
+                    with open(NVENC, "w") as f:
+                        f.write(which)
+        except (OSError, TypeError, ValueError, subprocess.TimeoutExpired):
+            pass                # the processor encodes, or it is tried again the next time
+
+    @staticmethod
+    def forget():
+        try:
+            os.remove(NVENC)
+        except OSError:
+            pass
+
+
+def can_record():
+    return bool(shutil.which("ffmpeg") and (not WAYLAND or shutil.which("wf-recorder")))
+
+
+def picture_from(cmd):
+    """The picture a program writes as PPM, or None."""
+    try:
+        done = subprocess.run(cmd, capture_output=True)
+        if done.returncode == 0 and done.stdout:
+            loader = GdkPixbuf.PixbufLoader.new_with_type("pnm")
+            loader.write(done.stdout)
+            loader.close()
+            return loader.get_pixbuf()
+    except (OSError, GLib.Error):
+        pass
+    return None
 
 
 def grab():
     """All the screen as it looks. Under a compositor GDK's copy of the root window can come out black or stale;
-    ffmpeg's (XShm) does not, so it is used when it is there."""
+    ffmpeg's (XShm) does not, so it is used when it is there. On Wayland neither sees anything: grim does."""
+    if WAYLAND:
+        return picture_from(["grim", "-s", "1", "-t", "ppm", "-"])
     root = Gdk.get_default_root_window()
     width, height = root.get_width(), root.get_height()
     if shutil.which("ffmpeg"):
-        done = subprocess.run(["ffmpeg", "-v", "error", "-f", "x11grab", "-video_size", "%dx%d" % (width, height),
+        pixbuf = picture_from(["ffmpeg", "-v", "error", "-f", "x11grab", "-video_size", "%dx%d" % (width, height),
                                "-i", os.environ.get("DISPLAY", ":0"), "-frames:v", "1",
-                               "-f", "image2pipe", "-c:v", "ppm", "-"], capture_output=True)
-        raw = done.stdout
-        if done.returncode == 0 and raw:
-            try:
-                loader = GdkPixbuf.PixbufLoader.new_with_type("pnm")
-                loader.write(raw)
-                loader.close()
-                if loader.get_pixbuf():
-                    return loader.get_pixbuf()
-            except GLib.Error:
-                pass
+                               "-f", "image2pipe", "-c:v", "ppm", "-"])
+        if pixbuf:
+            return pixbuf
     return Gdk.pixbuf_get_from_window(root, 0, 0, width, height)
 
 
@@ -201,35 +261,74 @@ def monitor_box(x, y):
     return m.x, m.y, m.width, m.height
 
 
+def turn(x, y):
+    """The wf-recorder filter that sets a turned monitor's picture upright: it gets it as the panel has it."""
+    try:
+        listed = subprocess.run(["wlr-randr"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    # one block a monitor: its name at the start of a line, its details indented
+    for block in re.split(r"\n(?=\S)", listed):
+        at = re.search(r"^\s+Position: (-?\d+),(-?\d+)", block, re.M)
+        how = re.search(r"^\s+Transform: (\S+)", block, re.M)
+        if at and how and (int(at[1]), int(at[2])) == (x, y):
+            flip, _dash, angle = how[1].rpartition("-")
+            if how[1] == "flipped":
+                flip, angle = "flipped", "normal"
+            steps = {"90": ["transpose=1"], "180": ["hflip", "vflip"], "270": ["transpose=2"]}.get(angle, [])
+            steps = steps + (["hflip"] if flip else [])
+            return ["-F", ",".join(steps)] if steps else []
+    return []
+
+
+def png(pixbuf):
+    """It as a PNG file. Compressed less than by default, which takes a fraction of the time; it loses nothing."""
+    return pixbuf.save_to_bufferv("png", ["compression"], ["1"])[1]
+
+
+def write(path, data):
+    f = open(path, "wb")
+    try:
+        with f:
+            f.write(data)
+    except OSError:
+        os.remove(path)         # not half of it
+        raise
+
+
 def keep(pixbuf, path, clipboard=True):
     """Where it is kept (or None) and on the clipboard. False if it could not be saved there: then it is on the
     clipboard and in a temporary file, and a notification says so."""
-    failed = None
+    failed, data = None, png(pixbuf)
     if path:
         try:
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-            pixbuf.savev(path, "png", [], [])
-        except (OSError, GLib.Error) as e:
-            failed = e
-    if (clipboard or failed) and shutil.which("xclip"):
-        # xclip stays behind to hand the picture over, until something else is copied
-        data = pixbuf.save_to_bufferv("png", [], [])[1]
-        subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png"], input=data,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            write(path, data)
+        except OSError as e:
+            failed = "%s: %s" % (e.strerror, path)
+    # on Wayland, only the X11 program with the focus may copy
+    copier = ["wl-copy", "--type", "image/png"] if WAYLAND else ["xclip", "-selection", "clipboard", "-t", "image/png"]
+    copied = False
+    if (clipboard or failed) and shutil.which(copier[0]):
+        # it stays behind to hand the picture over, until something else is copied
+        copied = subprocess.run(copier, input=data,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    if WAYLAND and clipboard and not copied and not path:
+        return keep(pixbuf, default_path(), clipboard=False)        # or it would be nowhere
     if failed is None:
         return path
-    rescue(pixbuf, getattr(failed, "message", None) or str(failed))
+    rescue(data, failed)
     return False
 
 
-def rescue(pixbuf, error):
+def rescue(data, error):
     body = error
     try:
         handle, spare = tempfile.mkstemp(prefix=time.strftime("Screenshot-%Y-%m-%d-%H%M%S-"), suffix=".png")
         os.close(handle)
-        pixbuf.savev(spare, "png", [], [])
+        write(spare, data)
         body = _("%(error)s. A copy is at %(path)s") % {"error": error, "path": spare}
-    except (OSError, GLib.Error):
+    except OSError:
         pass
     print("lumen-shot: " + body, file=sys.stderr)
     notify(_("The screenshot could not be saved"), body, urgent=True)
@@ -269,7 +368,8 @@ class Picker:
         self.shown = []                      # the boxes the last frame drew over the dimmed screen
         self.closed = False
 
-        self.win = popup(Gdk.WindowTypeHint.DND)
+        # on Wayland only a normal one gets the keyboard
+        self.win = popup(Gdk.WindowTypeHint.NORMAL if WAYLAND else Gdk.WindowTypeHint.DND)
         # a visual with alpha, so picom never takes it for a fullscreen window and stops compositing
         visual = self.win.get_screen().get_rgba_visual()
         if visual:
@@ -302,7 +402,7 @@ class Picker:
         bar.get_style_context().add_class("shotbar")
         bar.add(icon_button("camera-photo-symbolic", _("Keep the picture in Pictures  (Enter)"), self.save))
         bar.add(icon_button("edit-copy-symbolic", _("Copy the picture  (Ctrl+C)"), self.copy))
-        if shutil.which("ffmpeg"):
+        if can_record():
             bar.add(icon_button("media-record-symbolic", _("Record a video to Videos  (R)"), self.record, "rec"))
             bar.add(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
             self.mic = icon_button("", "", lambda: self.toggle("mic"))
@@ -453,6 +553,8 @@ class Picker:
         self.area.queue_draw()
 
     def place_bar(self):
+        if can_record():
+            Nvenc.ask()         # while the button is looked for
         self.bar.show_all()
         size = self.bar.get_preferred_size()[1]
         bw, bh = size.width, size.height
@@ -476,7 +578,7 @@ class Picker:
                 self.save()
             elif name in ("c", "C") and ev.state & Gdk.ModifierType.CONTROL_MASK:
                 self.copy()
-            elif name in ("r", "R") and shutil.which("ffmpeg"):
+            elif name in ("r", "R") and can_record():
                 self.record()
 
     # what to do with it
@@ -487,6 +589,7 @@ class Picker:
         self.closed = True
         Gdk.Display.get_default().get_default_seat().ungrab()
         self.win.destroy()
+        Gdk.Display.get_default().flush()       # gone now, not after the picture is saved
         self.app.picker = None
 
     def cancel(self):
@@ -510,40 +613,89 @@ class Picker:
     def copy(self):
         picture = self.picture()
         self.close()
-        keep(picture, None)
-        print("")
-        notify(_("Screenshot taken"), _("Copied to the clipboard"))
+        path = keep(picture, None)
+        if path is False:
+            self.app.failed = True
+        else:
+            print(path or "")
+            notify(_("Screenshot taken"), path or _("Copied to the clipboard"), file=path)
         Gtk.main_quit()
 
     def record(self):
         rect, options = self.rect, dict(self.options)
         self.close()
-        # let the screen show what is under the picker again first
-        GLib.timeout_add(250, lambda: (setattr(self.app, "recorder", Recorder(rect, options, self.colours)), False)[1])
+        self.app.recorder = Recorder(rect, options)
 
 
 # ---- recording
 
 class Recorder:
-    def __init__(self, rect, options, colours):
+    """It shows at once where it records; what takes a while, to begin and to end, is done in a thread."""
+
+    def __init__(self, rect, options):
         x, y, w, h = rect
+        mx, my, mw, mh = monitor_box(x + w / 2, y + h / 2)
+        if WAYLAND:         # wf-recorder sees one monitor: the one with the middle
+            x, y, w, h = max(x, mx), max(y, my), min(x + w, mx + mw) - max(x, mx), min(y + h, my + mh) - max(y, my)
         w, h = max(16, w - w % 2), max(16, h - h % 2)      # H.264 wants even sizes
         self.rect = (x, y, w, h)
         self.path = video_path()
+        self.screen = self.proc = None      # wf-recorder, and ffmpeg
+        self.cut = False                    # it ended by itself
+        self.stopping = self.failed = False
+        self.started = None
+        self.red = rgb(RED)
+        self.windows = self.frame()
+        self.bar = self.indicator()
+        closed = time.monotonic()
+        apart(lambda: self.begin(options, (mx, my), closed), self.begun)
+
+    def begin(self, options, monitor, closed):
+        """Starts the programs. Says what sound they record, or None if it was stopped before."""
+        x, y, w, h = self.rect
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        nvenc = Nvenc.answer()
+        # let the screen show what is under the picker again first
+        time.sleep(max(0, closed + .25 - time.monotonic()))
+        if self.stopping:
+            return None
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-               "-thread_queue_size", "1024", "-f", "x11grab", "-framerate", "60",
-               "-video_size", "%dx%d" % (w, h), "-i", "%s+%d,%d" % (os.environ.get("DISPLAY", ":0"), x, y)]
+               "-thread_queue_size", "1024"]
+        self.log = open(LOG, "w")
+        pipe = None                         # what wf-recorder writes to ffmpeg
+        if WAYLAND:
+            pipe, end = os.pipe()
+            encoder = (["-c", "h264_nvenc", "-p", "preset=p5", "-p", "tune=hq", "-p", "rc=vbr", "-p", "cq=23", "-p", "b=0"]
+                       if nvenc else ["-c", "libx264", "-p", "preset=veryfast", "-p", "crf=23"])
+            recorder = (["wf-recorder", "-y", "-D", "-r", "60", "-g", "%d,%d %dx%d" % (x, y, w, h)] + turn(*monitor) +
+                        encoder + ["-x", "yuv420p", "-m", "nut", "-f", "pipe:%d" % end])
+            self.screen = subprocess.Popen(recorder, stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log,
+                                           pass_fds=[end])
+            os.close(end)
+            # the sound's times are the clock's and the picture's count from its first: it is set to the clock too,
+            # or the sound, which starts later, would be ahead. It says its first words at its first picture, up to
+            # half a second before the encoder hands anything over
+            limit = time.time() + 5
+            while not os.path.getsize(LOG) and self.screen.poll() is None and time.time() < limit and not self.stopping:
+                time.sleep(0.005)
+            began = time.time()
+            grabbed = ["-copyts", "-itsoffset", "%.6f" % began, "-f", "nut", "-i", "pipe:%d" % pipe]
+        else:
+            grabbed = ["-f", "x11grab", "-framerate", "60", "-video_size", "%dx%d" % (w, h),
+                       "-i", "%s+%d,%d" % (os.environ.get("DISPLAY", ":0"), x, y)]
+        cmd += grabbed
         desk = options["desktop"] and desktop_source()
         mic = options["mic"] and mic_source()
         sources = [s for s in (desk, mic) if s]
         for s in sources:
             cmd += ["-thread_queue_size", "1024", "-f", "pulse", "-i", s]
-        if has_nvenc():
+        if WAYLAND:
+            cmd += ["-c:v", "copy", "-output_ts_offset", "%.6f" % -began]
+        elif nvenc:
             cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "23", "-b:v", "0"]
         else:
             cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"]
-        cmd += ["-pix_fmt", "yuv420p", "-map", "0:v"]
+        cmd += ([] if WAYLAND else ["-pix_fmt", "yuv420p"]) + ["-map", "0:v"]
         if len(sources) == 2:
             cmd += ["-filter_complex", "[1:a][2:a]amix=inputs=2:duration=longest:normalize=0[a]", "-map", "[a]"]
         elif sources:
@@ -551,17 +703,32 @@ class Recorder:
         if sources:
             cmd += ["-c:a", "aac", "-b:a", "160k"]
         cmd += ["-movflags", "+faststart", self.path]
-        self.log = open(LOG, "w")
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=self.log, stderr=self.log)
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=self.log, stderr=self.log,
+                                     pass_fds=[pipe] if pipe is not None else [])
+        if pipe is not None:
+            os.close(pipe)
+        return (_("with the microphone and the desktop's sound") if mic and desk else
+                _("with the microphone") if mic else _("with the desktop's sound") if desk else _("without sound"))
+
+    def begun(self, sound, error):
+        if error or self.stopping:      # nothing was recorded yet
+            for program in (self.screen, self.proc):
+                if program:
+                    program.kill()
+                    program.wait()
+            if self.proc and os.path.exists(self.path):
+                os.remove(self.path)
+            if error:
+                self.fail(str(error))
+            self.leave()
+            return
         self.started = GLib.get_monotonic_time()
-        self.stopping = self.finished = self.failed = False
-        sound = (_("with the microphone and the desktop's sound") if mic and desk else
-                 _("with the microphone") if mic else _("with the desktop's sound") if desk else _("without sound"))
-        notify(_("Recording"), _("%(w)d × %(h)d, %(sound)s. Run lumen-shot again or press ⏹ to stop") %
-               {"w": w, "h": h, "sound": sound}, icon="media-record")
-        self.red = rgb(RED)
-        self.windows = self.frame() + [self.indicator()]
+        self.dot.show()
+        self.spinner.hide()
+        self.say("0:00")
         GLib.timeout_add(500, self.tick)
+        notify(_("Recording"), _("%(w)d × %(h)d, %(sound)s. Run lumen-shot again or press ⏹ to stop") %
+               {"w": self.rect[2], "h": self.rect[3], "sound": sound}, icon="media-record")
 
     def frame(self):
         """A red line around what is recorded, outside it."""
@@ -587,15 +754,27 @@ class Recorder:
         win = popup(Gdk.WindowTypeHint.NOTIFICATION)
         box = Gtk.Box(spacing=8)
         box.get_style_context().add_class("recbar")
-        dot = Gtk.Label(label="●")
-        dot.get_style_context().add_class("dot")
-        self.clock = Gtk.Label(label="0:00")
-        box.add(dot)
-        box.add(self.clock)
-        box.add(icon_button("media-playback-stop-symbolic", _("Stop recording"), self.stop))
+        self.dot = Gtk.Label(label="●")
+        self.dot.get_style_context().add_class("dot")
+        self.spinner = Gtk.Spinner(active=True)
+        self.clock = Gtk.Label(label=_("Starting…"))
+        self.button = icon_button("media-playback-stop-symbolic", _("Stop recording"), self.stop)
+        for child in (self.dot, self.spinner, self.clock, self.button):
+            box.add(child)
         win.add(box)
         box.show_all()
-        size = box.get_preferred_size()[1]
+        self.dot.hide()
+        self.place(win)
+        win.show()
+        return win
+
+    def say(self, text):
+        self.clock.set_text(text)
+        self.bar.resize(1, 1)       # no wider than it has to be
+        self.place(self.bar)
+
+    def place(self, win):
+        size = win.get_child().get_preferred_size()[1]
         bw, bh = size.width, size.height
         x, y, w, h = self.rect
         mx, my, mw, mh = monitor_box(x + w / 2, y + h / 2)
@@ -607,56 +786,91 @@ class Recorder:
         else:                                   # nowhere outside: its corner
             by = y + 10
         win.move(int(bx), int(by))
-        win.show_all()
-        return win
 
     def tick(self):
         if self.stopping:
             return False
-        if self.proc.poll() is not None:
-            self.finish()
+        if self.screen and self.screen.poll() is not None:
+            self.cut = True         # ffmpeg would go on with the sound alone
+        if self.cut or self.proc.poll() is not None:
+            self.stop()
             return False
         secs = (GLib.get_monotonic_time() - self.started) // 1000000
         self.clock.set_text("%d:%02d" % (secs // 60, secs % 60))
-        for win in self.windows:
+        for win in self.windows + [self.bar]:
             if win.get_window():
                 win.get_window().raise_()
         return True
 
-    def stop(self, *_):
+    def stop(self):
         if self.stopping:
             return False
         self.stopping = True
         for win in self.windows:
             win.destroy()
-        try:
-            self.proc.stdin.write(b"q")       # ffmpeg finishes the file
-            self.proc.stdin.flush()
-        except (BrokenPipeError, OSError):
-            pass
-        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, self.proc.pid, lambda *_: self.finish())
-        GLib.timeout_add_seconds(15, lambda: (self.proc.poll() is None and self.proc.kill(), False)[1])
+        if self.started is None:        # begun() sees to it
+            self.bar.hide()
+            return False
+        self.dot.hide()
+        self.spinner.show()
+        self.button.set_sensitive(False)
+        self.say(_("Saving…"))
+        apart(self.end, self.finish)
         return False
 
-    def finish(self):
-        if self.finished:
+    def end(self):
+        """Has the programs finish the file, and waits for them."""
+        self.stop_screen()
+        if WAYLAND:         # it doesn't always hear the q while it records sound by the clock
+            if self.proc.poll() is None:
+                self.proc.send_signal(signal.SIGINT)
+        else:
+            try:
+                self.proc.stdin.write(b"q")       # ffmpeg finishes the file
+                self.proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+        try:
+            self.proc.wait(300)      # a long recording is written again whole at the end
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+    def stop_screen(self):
+        """wf-recorder writes what it still has, so it goes first."""
+        if not self.screen:
             return
-        self.finished = True
-        self.proc.wait()
+        if self.screen.poll() is None:
+            self.screen.send_signal(signal.SIGINT)
+        try:
+            self.screen.wait(3)
+        except subprocess.TimeoutExpired:
+            self.screen.kill()
+            self.screen.wait()
+
+    def finish(self, _result, error):
         self.log.close()
-        for win in self.windows:
-            win.destroy()
         written = os.path.exists(self.path) and os.path.getsize(self.path)
-        if self.proc.returncode == 0 and written:
+        # 255: asked to end, it did
+        if not error and self.proc.returncode in ((0, 255) if WAYLAND else (0,)) and written and not self.cut:
             print(self.path)
             notify(_("Recording saved"), self.path, icon="media-record", file=self.path)
         else:
-            self.failed = True
             with open(LOG, errors="replace") as f:
-                why = f.read()[-300:]
+                why = f.read()[-300:] or str(error or "")
             if written:         # part of it may still play
                 why += "\n" + _("What was recorded is at %s") % self.path
-            notify(_("The recording failed"), why, icon="media-record", urgent=True)
+            self.fail(why)
+        self.leave()
+
+    def fail(self, why):
+        self.failed = True
+        Nvenc.forget()          # it may have been that
+        notify(_("The recording failed"), why, icon="media-record", urgent=True)
+
+    def leave(self):
+        for win in self.windows + [self.bar]:
+            win.destroy()
         Gtk.main_quit()
 
 
@@ -702,7 +916,7 @@ def interactive(pixbuf, colours):
         f.write(str(os.getpid()))
     try:
         provider = Gtk.CssProvider()
-        provider.load_from_data((CSS % dict(colours, red=RED)).encode())
+        provider.load_from_data((CSS % dict(colours, red=RED) + pressed(".shotbar") + pressed(".recbar")).encode())
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider,
                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         app = App(pixbuf, colours)
@@ -767,6 +981,9 @@ def main():
         finish(pixbuf)
     elif mode == "window":
         r = window_rect()
+        if r is None and WAYLAND:       # it may have one that X11 doesn't know of
+            print("lumen-shot: the window with the focus is not known", file=sys.stderr)
+            return 1
         finish(crop(pixbuf, *r) if r else pixbuf)
     elif scripted:
         App(pixbuf, theme(), lambda r: finish(crop(pixbuf, *r)))

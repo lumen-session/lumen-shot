@@ -4,9 +4,11 @@
 #
 #   tests/shot/run.sh PREFIX
 set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
 PREFIX=${1:-/usr/local}
 WORK=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; rm -rf "$WORK"' EXIT
+unset WAYLAND_DISPLAY      # it is an X11 desktop here
 export HOME=$WORK/home XDG_CONFIG_HOME=$WORK/home/.config XDG_RUNTIME_DIR=$WORK/run DISPLAY=${DISP:-:95} NO_AT_BRIDGE=1 PATH=$PREFIX/bin:$PATH
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME/lumen"
 echo '{"mic": false, "desktop": false}' >"$XDG_CONFIG_HOME/lumen/shot.json"
@@ -58,6 +60,7 @@ if command -v ffmpeg >/dev/null; then
   [ "$(ffprobe -v error -select_streams v -show_entries stream=width,height -of csv=p=0 "$V" 2>/dev/null)" = 200,150 ]
   ok $? "as big as it was dragged, even"
   [ ! -e "$XDG_RUNTIME_DIR/lumen-shot.pid" ]; ok $? "and nothing is left running"
+  python3 -B -W ignore::DeprecationWarning "$HERE/recorder_test.py" "$PREFIX/bin/lumen-shot"; ok $? "the recording's bar and its own tests"
 else
   # CI names what has to be there, so that a green run has tried the recording
   case " ${LUMEN_TEST_REQUIRE:-} " in

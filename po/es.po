@@ -105,3 +105,9 @@ msgstr "%(error)s. Hay una copia en %(path)s"
 
 msgid "What was recorded is at %s"
 msgstr "Lo grabado está en %s"
+
+msgid "Starting…"
+msgstr "Iniciando…"
+
+msgid "Saving…"
+msgstr "Guardando…"

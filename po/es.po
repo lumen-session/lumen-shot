@@ -111,3 +111,24 @@ msgstr "Iniciando…"
 
 msgid "Saving…"
 msgstr "Guardando…"
+
+msgid "Pencil  (P)"
+msgstr "Lápiz  (P)"
+
+msgid "Arrow  (A)"
+msgstr "Flecha  (A)"
+
+msgid "Text  (T)"
+msgstr "Texto  (T)"
+
+msgid "Eraser  (E)"
+msgstr "Goma  (E)"
+
+msgid "Mosaic  (M)"
+msgstr "Mosaico  (M)"
+
+msgid "Blur  (B)"
+msgstr "Difuminar  (B)"
+
+msgid "Undo  (Ctrl+Z)"
+msgstr "Deshacer  (Ctrl+Z)"

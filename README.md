@@ -1,6 +1,7 @@
 # lumen-shot
 
-lumen-shot: screenshots and screen recordings.
+lumen-shot: screenshots and screen recordings. A selection can be drawn on before it is kept or copied: pencil, arrow,
+text, eraser, mosaic and blur, with undo.
 
 Part of [Lumen](https://github.com/lumen-session/lumen-session). Split out of `madkoding/lumen-wm`, with its history.
 

@@ -48,6 +48,40 @@ P=$!; sleep 1.5
 xdotool mousemove 120 90 mousedown 1 mousemove 200 150 mouseup 1
 sleep 0.5; xdotool key Escape; wait $P
 [ "$(cat "$WORK/esc2")" = "" ]; ok $? "and Esc on the bar takes nothing"
+# ---- drawing on it: over the xterm, a 100x80 selection at 120,90
+pixel() { convert "$1" -crop "1x1+$2+$3" -format '%[hex:p{0,0}]' info: 2>/dev/null; }
+drag() { xdotool mousemove "$1" "$2" mousedown 1 mousemove "$3" "$4" mousemove "$5" "$6" mouseup 1; sleep 0.3; }
+# edit NAME KEYS...: selects, runs the function and keeps the picture with Enter; its path goes to $E
+edit() {
+  local name=$1; shift
+  lumen-shot >"$WORK/$name" 2>>"$WORK/err" &
+  P=$!; sleep 1.5
+  drag 120 90 200 150 220 170
+  "$@"
+  xdotool key Return; wait $P
+  E=$(cat "$WORK/$name"); sleep 1.1      # the names go by the second
+}
+pencil() { xdotool key p; drag 130 120 170 120 210 120; }
+edit e1 pencil
+[ "$(pixel "$E" 50 30)" = E5484D ]; ok $? "what the pencil draws is in the picture"
+[ "$(size "$E")" = 100x80 ]; ok $? "which is as big as the selection still"
+undone() { pencil; xdotool key ctrl+z ctrl+z; }
+edit e2 undone
+[ "$(pixel "$E" 50 30)" = 336699 ]; ok $? "Ctrl+Z takes it back, and with nothing left does nothing"
+erased() { pencil; xdotool key e; drag 170 100 170 120 170 140; }
+edit e3 erased
+[ "$(pixel "$E" 50 30)" = 336699 ] && [ "$(pixel "$E" 20 30)" = E5484D ]; ok $? "the eraser takes off what was drawn only"
+typed() { xdotool key t mousemove 130 100 click 1; xdotool type --delay 50 'MMr'; xdotool key dead_acute e Return; }
+edit e4 typed
+[ "$(convert "$E" -fill black +opaque '#E5484D' -format '%[fx:mean>0]' info: 2>/dev/null)" = 1 ]
+ok $? "text is typed (an r in it, an accent) and the first Enter only ends it"
+dropped() { pencil; xdotool key Escape; drag 130 140 180 150 210 160; }
+edit e5 dropped
+[ "$(size "$E")" = 100x80 ] && [ "$(pixel "$E" 50 30)" = E5484D ]
+ok $? "Esc lets go of the tool, and a drag then does not lose what was drawn"
+
+python3 -B "$HERE/annotate_test.py" "$PREFIX/share/lumen-wm" >"$WORK/unit" 2>&1
+r=$?; ok $r "the drawing and its own tests"; [ $r = 0 ] || cat "$WORK/unit"
 if command -v ffmpeg >/dev/null; then
   lumen-shot >"$WORK/video" 2>>"$WORK/err" &
   P=$!; sleep 1.5

@@ -3,7 +3,8 @@
 
 --region (the default) lets you drag the part of the screen you want (a click takes the whole monitor, Esc cancels),
 then a bar keeps it in Pictures/Screenshots (Enter), copies it (Ctrl+C) or records it to Videos (R), with the
-microphone and the desktop's sound or without. Running lumen-shot again while it records stops the recording.
+microphone and the desktop's sound or without. Before keeping or copying it, the picture can be drawn on: pencil (P),
+arrow (A), text (T), eraser (E), mosaic (M) and blur (B), with Ctrl+Z to undo; a video has none of it. Running lumen-shot again while it records stops the recording.
 With --output or --no-save the dragged region is taken as soon as the button is let go. --full takes all the screen;
 --window the window that has the focus. A picture is kept in Pictures/Screenshots (or in FILE) and copied to the
 clipboard. A click on the notification that says where a file went opens its folder with it selected, which is what
@@ -25,6 +26,7 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
 import cairo
 
+import lumen_annotate as annotate
 from lumen_busy import apart, pressed
 from lumen_theme import theme
 
@@ -43,6 +45,7 @@ CSS = """
                   min-width: 20px; min-height: 20px; color: %(fg)s; }
 .shotbar button:hover { background: alpha(%(accent)s,.22); }
 .shotbar button.off { color: alpha(%(fg)s,.4); }
+.shotbar button.on { background: alpha(%(accent)s,.34); }
 .shotbar button.rec { color: %(red)s; }
 .shotbar separator { background: alpha(%(fg)s,.18); min-width: 1px; margin: 6px 5px; }
 .recbar { background: alpha(%(bg)s,.96); border-radius: 10px; padding: 3px 4px 3px 12px;
@@ -364,6 +367,12 @@ class Picker:
         self.width, self.height = pixbuf.get_width(), pixbuf.get_height()
         self.options = load_options()
         self.start = self.rect = self.pointer = None
+        self.tool, self.colour, self.thick = None, annotate.COLOURS[0], annotate.WIDTHS[1]
+        self.items = []                     # what has been drawn on the selection
+        self.stroke = self.typing = None    # the item the mouse is drawing, and the text being typed
+        self.source = self.drawn = None     # the selection as a picture, and the layer of the items
+        self.keys = Gtk.IMContextSimple()   # for accents made with dead keys
+        self.keys.connect("commit", self.type)
         self.bright = self.dim = None        # the screen as it is and dimmed, made once
         self.shown = []                      # the boxes the last frame drew over the dimmed screen
         self.closed = False
@@ -398,8 +407,18 @@ class Picker:
         self.bar.hide()
 
     def make_bar(self):
+        whole = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        whole.get_style_context().add_class("shotbar")
         bar = Gtk.Box(spacing=2)
-        bar.get_style_context().add_class("shotbar")
+        whole.add(bar)
+        self.tools = {}
+        for tool, tip in zip(annotate.TOOLS, (_("Pencil  (P)"), _("Arrow  (A)"), _("Text  (T)"), _("Eraser  (E)"),
+                                              _("Mosaic  (M)"), _("Blur  (B)"))):
+            button = self.tools[tool] = icon_button("", tip, lambda tool=tool: self.select(tool))
+            button.set_image(Gtk.Image.new_from_surface(annotate.icon(tool, self.colours["fg"])))
+            bar.add(button)
+        bar.add(icon_button("edit-undo-symbolic", _("Undo  (Ctrl+Z)"), self.undo))
+        bar.add(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
         bar.add(icon_button("camera-photo-symbolic", _("Keep the picture in Pictures  (Enter)"), self.save))
         bar.add(icon_button("edit-copy-symbolic", _("Copy the picture  (Ctrl+C)"), self.copy))
         if can_record():
@@ -412,7 +431,103 @@ class Picker:
             self.show_options()
         bar.add(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
         bar.add(icon_button("window-close-symbolic", _("Cancel  (Esc)"), self.cancel))
-        return bar
+        self.style_row = self.make_style_row()
+        whole.add(self.style_row)
+        return whole
+
+    def make_style_row(self):
+        """The colours and widths, shown while a tool is held."""
+        row = Gtk.Box(spacing=2, halign=Gtk.Align.CENTER)
+        self.swatches, self.widths = {}, {}
+        for colour in annotate.COLOURS:
+            button = self.swatches[colour] = icon_button("", "", lambda c=colour: self.style(colour=c))
+            button.set_image(Gtk.Image.new_from_surface(self.dot(colour, 7)))
+            row.add(button)
+        row.add(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        for width, radius in zip(annotate.WIDTHS, (2.5, 4.5, 7)):
+            button = self.widths[width] = icon_button("", "", lambda w=width: self.style(thick=w))
+            button.set_image(Gtk.Image.new_from_surface(self.dot(self.colours["fg"], radius)))
+            row.add(button)
+        row.show_all()
+        row.hide()
+        row.set_no_show_all(True)
+        return row
+
+    def dot(self, colour, radius):
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 20, 20)
+        cr = cairo.Context(surface)
+        cr.arc(10, 10, radius, 0, 7)
+        cr.set_source_rgb(*rgb(colour))
+        cr.fill_preserve()
+        cr.set_source_rgba(*rgb(self.colours["fg"]), .5)     # so that black and white show on any theme
+        cr.set_line_width(1)
+        cr.stroke()
+        return surface
+
+    # drawing on the selection
+
+    def show_tools(self):
+        for chosen, buttons in ((self.tool, self.tools), (self.colour, self.swatches), (self.thick, self.widths)):
+            for key, button in buttons.items():
+                ctx = button.get_style_context()
+                (ctx.add_class if key == chosen else ctx.remove_class)("on")
+        self.style_row.set_visible(self.tool is not None)
+
+    def select(self, tool):
+        """Takes the tool, or lets go of the one that is held."""
+        self.end_text()
+        self.tool = None if tool == self.tool else tool
+        self.show_tools()
+        self.place_bar()
+        self.redraw()
+
+    def style(self, colour=None, thick=None):
+        self.colour, self.thick = colour or self.colour, thick or self.thick
+        if self.typing:
+            self.typing.colour, self.typing.width = self.colour, self.thick
+        self.show_tools()
+        self.redraw()
+
+    def undo(self):
+        if self.typing:
+            self.typing = None
+        elif self.items and not self.stroke:
+            self.items.pop()
+            self.drawn = None
+        self.redraw()
+
+    def type(self, _context, text):
+        if self.typing:
+            self.typing.text += text
+            self.redraw()
+
+    def end_text(self):
+        if self.typing and self.typing.text.strip():
+            self.items.append(self.typing)
+            self.drawn = None
+        self.typing = None
+        self.keys.reset()
+        self.redraw()
+
+    def under(self):
+        if self.source is None:
+            self.source = crop(self.shot, *self.rect)
+        return self.source
+
+    def paint_items(self, cr):
+        pending = self.stroke
+        if self.typing:     # with a caret
+            t = self.typing
+            pending = annotate.Item("text", t.colour, t.width, t.points, t.text + "|")
+        if not (self.items or pending):
+            return
+        if self.drawn is None:
+            self.drawn = annotate.layer(self.under(), self.items)
+        surface = annotate.layer(self.under(), [pending], self.drawn) if pending else self.drawn
+        x, y = self.rect[:2]
+        cr.set_source_surface(surface, x, y)
+        cr.rectangle(x, y, surface.get_width(), surface.get_height())
+        cr.fill()
 
     def show_options(self):
         mic, desk = self.options["mic"], self.options["desktop"]
@@ -487,6 +602,8 @@ class Picker:
             cr.set_source_surface(bright, 0, 0)
             cr.rectangle(x, y, w, h)
             cr.fill()
+            if not self.start:
+                self.paint_items(cr)
             cr.set_source_rgb(*self.accent)
             cr.set_line_width(2)
             cr.rectangle(x - 1, y - 1, w + 2, h + 2)
@@ -522,10 +639,37 @@ class Picker:
             if not self.rect:
                 self.cancel()
             return
+        if self.tool:
+            self.draw_at(ev)
+            return
+        if self.items:          # another selection would lose them
+            return
+        self.source = self.drawn = None
         self.bar.hide()
         self.start = (ev.x, ev.y)
         self.rect = None
         self.area.queue_draw()
+
+    def draw_at(self, ev):
+        """A press with a tool: starts a stroke or a text, if it is on the selection."""
+        x, y, w, h = self.rect
+        if ev.type != Gdk.EventType.BUTTON_PRESS:       # the extra one of a double click
+            return
+        self.end_text()
+        if x <= ev.x < x + w and y <= ev.y < y + h:
+            item = annotate.Item(self.tool, self.colour, self.thick, [(ev.x - x, ev.y - y)])
+            if self.tool == "text":
+                self.typing = item
+            else:
+                self.stroke = item
+            self.redraw()
+
+    def extend(self, x, y):
+        point = (x - self.rect[0], y - self.rect[1])
+        if self.stroke.tool in ("pencil", "eraser"):
+            self.stroke.points.append(point)
+        else:
+            self.stroke.points[1:] = [point]
 
     def stretch(self, x, y):
         x0, y0 = self.start
@@ -535,9 +679,16 @@ class Picker:
         self.pointer = (ev.x, ev.y)
         if self.start:
             self.stretch(ev.x, ev.y)
+        elif self.stroke:
+            self.extend(ev.x, ev.y)
         self.redraw()
 
     def release(self, _w, ev):
+        if ev.button == 1 and self.stroke:
+            self.extend(ev.x, ev.y)
+            self.items.append(self.stroke)
+            self.stroke = self.drawn = None
+            self.redraw()
         if ev.button != 1 or not self.start:
             return
         # where the button was let go, not where the last motion drawn was: under load the frames lag behind
@@ -571,13 +722,34 @@ class Picker:
 
     def key(self, _w, ev):
         name = Gdk.keyval_name(ev.keyval)
-        if name == "Escape":
-            self.cancel()
+        ctrl = ev.state & Gdk.ModifierType.CONTROL_MASK
+        if self.typing and not (ctrl and name in ("c", "C", "z", "Z")):
+            if name == "Escape":
+                self.typing = None
+                self.keys.reset()
+            elif name in ("Return", "KP_Enter"):
+                self.end_text()
+            elif name == "BackSpace":
+                self.typing.text = self.typing.text[:-1]
+            else:
+                self.keys.filter_keypress(ev)
+            self.redraw()
+        elif name == "Escape":
+            if self.tool:
+                self.select(self.tool)
+            else:
+                self.cancel()
         elif self.rect and not self.start and not self.done:
+            letters = dict(zip("patemb", annotate.TOOLS))
             if name in ("Return", "KP_Enter"):
                 self.save()
-            elif name in ("c", "C") and ev.state & Gdk.ModifierType.CONTROL_MASK:
-                self.copy()
+            elif ctrl:
+                if name in ("c", "C"):
+                    self.copy()
+                elif name in ("z", "Z"):
+                    self.undo()
+            elif name.lower() in letters:
+                self.select(letters[name.lower()])
             elif name in ("r", "R") and can_record():
                 self.record()
 
@@ -597,7 +769,8 @@ class Picker:
         Gtk.main_quit()
 
     def picture(self):
-        return crop(self.shot, *self.rect)
+        self.end_text()
+        return annotate.compose(crop(self.shot, *self.rect), self.items)
 
     def save(self):
         picture = self.picture()

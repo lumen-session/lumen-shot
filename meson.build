@@ -20,6 +20,8 @@ foreach t : ['lumen-shot']
                  install_dir: get_option('bindir'), install_mode: 'rwxr-xr-x')
 endforeach
 
+install_data('src/lumen_annotate.py', install_dir: pkgdatadir)
+
 install_data('data/lumen-shot.desktop', install_dir: datadir / 'applications')
 
 if get_option('nls')
